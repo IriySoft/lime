@@ -75,9 +75,11 @@ class HTML5Helper
 			Sys.command("chmod", ["+x", webify]);
 		}
 
+		// A font webify can't convert, or a webify that can't run, as the Linux one can't where libffi.so.6 is
+		// missing, is left to the browser as the font file, with or without -verbose
 		if (Log.verbose)
 		{
-			System.runCommand("", webify, [FileSystem.fullPath(font.sourcePath)]);
+			System.runCommand("", webify, [FileSystem.fullPath(font.sourcePath)], true, true);
 		}
 		else
 		{
@@ -145,6 +147,8 @@ class HTML5Helper
 			}
 			else if (project.targetFlags.exists("yui"))
 			{
+				Log.warn("The YUI Compressor (-yui) is deprecated, and Lime 9 removes it. Minify with -minify alone, which uses the Google Closure Compiler, or with -minify -terser.");
+
 				var templatePaths = [
 					Path.combine(Haxelib.getPath(new Haxelib(#if lime "lime" #else "hxp" #end)), #if lime "templates" #else "" #end)
 				].concat(project.templatePaths);

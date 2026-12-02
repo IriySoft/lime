@@ -317,11 +317,89 @@ class MenuOpenCloseTest extends Test
 	}
 
 	/**
-		Starts a script that finds the menu the window shows, and chooses its
-		first item with the Down and Enter keys. When no menu shows, it cancels
-		the menu mode so that the test goes on, and fails.
+		What onOpen throws while a real context menu opens can't leave native code, which drops it, so
+		it is thrown again from popup() once the menu closes, before the chosen item's onSelect (#2459).
 	**/
-	private static function chooseFirstItem(window:Window):sys.io.Process
+	@:timeout(30000)
+	public function testWhatOnOpenThrowsComesOutOfPopup(async:Async):Void
+	{
+		if (window == null)
+		{
+			window = Application.current.createWindow({width: 64, height: 64, hidden: true, title: "MenuOpenCloseTest"});
+		}
+
+		if (window == null || !Menu.isSupported)
+		{
+			trace("No window with menus can be created here, so a real menu was not shown");
+			Assert.pass();
+			async.done();
+			return;
+		}
+
+		var menu = new Menu();
+		menu.add(new MenuItem("First"));
+
+		var opened = false;
+		var selected = false;
+		menu.onOpen.add(function()
+		{
+			opened = true;
+			throw "thrown in onOpen";
+		});
+		menu.onSelect.add(function(item) selected = true);
+
+		Timer.delay(function()
+		{
+			// The menu stays open for some frames, which on Windows the frame loop runs from the menu's
+			// modal loop, and those mustn't throw what onOpen threw, which popup() throws
+			var script = chooseFirstItem(window, 500);
+			var thrown:Dynamic = null;
+
+			try
+			{
+				menu.popup(window, 10, 10);
+			}
+			catch (e:Dynamic)
+			{
+				thrown = e;
+			}
+
+			var closedByScript = script.exitCode() == 0;
+			script.close();
+
+			// Nothing is left to come out of the application's own next update
+			@:privateAccess lime._internal.backend.native.NativeApplication.deferredException = null;
+			@:privateAccess lime._internal.backend.native.NativeApplication.deferredExceptionPending = false;
+
+			Timer.delay(function()
+			{
+				Assert.isTrue(closedByScript, "the menu was not found to choose from, and was canceled");
+
+				if (!opened)
+				{
+					// utest takes a warning as a failure, so the test passes, saying why
+					trace("onOpen was not dispatched, as native-desktop " + haxe.macro.Compiler.getDefine("native-desktop")
+						+ " here has no menu open events, so what it throws was not tested");
+					Assert.pass();
+				}
+				else
+				{
+					Assert.equals("thrown in onOpen", Std.string(thrown), "what popup() threw");
+					Assert.isFalse(selected, "onSelect was dispatched before what onOpen threw came out of popup()");
+				}
+
+				async.done();
+			}, 500);
+		}, 10);
+	}
+
+	/**
+		Starts a script that finds the menu the window shows, and chooses its
+		first item with the Down and Enter keys, after leaving it open for
+		`openFor` milliseconds. When no menu shows, it cancels the menu mode so
+		that the test goes on, and fails.
+	**/
+	private static function chooseFirstItem(window:Window, openFor:Int = 0):sys.io.Process
 	{
 		var hwnd = haxe.Int64.toStr(window.nativeHandle.window);
 		var script = "Add-Type -Namespace LimeTest -Name Menus -MemberDefinition @'\n"
@@ -343,6 +421,7 @@ class MenuOpenCloseTest extends Test
 			+ "while ((Get-Date) -lt $end) {\n"
 			+ "  $menu = [LimeTest.Menus]::Find($owner)\n"
 			+ "  if ($menu -ne [IntPtr]::Zero) {\n"
+			+ "    Start-Sleep -Milliseconds " + openFor + "\n"
 			// WM_KEYDOWN with VK_DOWN, then VK_RETURN
 			+ "    [LimeTest.Menus]::PostMessage($menu, 0x100, [IntPtr]0x28, [IntPtr]0) | Out-Null\n"
 			+ "    [LimeTest.Menus]::PostMessage($menu, 0x100, [IntPtr]0x0D, [IntPtr]0) | Out-Null\n"

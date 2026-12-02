@@ -15,7 +15,19 @@ import sys.io.File;
 **/
 class PlatformFixture
 {
+	/**
+		The version the Android target reads from the fixture's NDK.
+	**/
+	public static inline var ANDROID_NDK_VERSION = "27.2.12479018";
+
 	public var fixture(default, null):Fixture;
+
+	/**
+		Whether hxp's Log is muted while a step runs. hxp only keeps the warnings it prints, so a
+		test that reads them with `warned()` sets this to false.
+	**/
+	public var mute:Bool = true;
+
 	public var platform(default, null):PlatformTarget;
 
 	/**
@@ -57,11 +69,44 @@ class PlatformFixture
 
 	/**
 		Parses a project file, then runs the update step of the fixture's target on it.
-		`configure` can change the parsed project first, as the command line does.
+		`configure` can change the parsed project first, as the command line does, and
+		`prepare` is given the platform before its update runs.
 	**/
-	public function update(xml:String, configure:HXProject->Void = null):Void
+	public function update(xml:String, configure:HXProject->Void = null, prepare:PlatformTarget->Void = null):Void
 	{
+		execute(xml, "update", true, configure, prepare);
+	}
+
+	/**
+		Parses a project file, then runs the build step of the fixture's target on what an earlier
+		`update()` wrote, as `lime build -noupdate` does. The commands the build runs, such as
+		`haxe`, are run, as `-dryrun` would skip them, unless `dryRun` skips them too. Files the
+		skipped commands would have made, such as the executable a build copies, are the test's to write.
+	**/
+	public function build(xml:String, configure:HXProject->Void = null, dryRun:Bool = false):Void
+	{
+		var noupdate = fixture.targetFlags.exists("noupdate");
+		fixture.targetFlags.set("noupdate", "");
+
+		try
+		{
+			execute(xml, "build", dryRun, configure, null);
+		}
+		catch (e:Dynamic)
+		{
+			if (!noupdate) fixture.targetFlags.remove("noupdate");
+			throw e;
+		}
+
+		if (!noupdate) fixture.targetFlags.remove("noupdate");
+	}
+
+	private function execute(xml:String, command:String, dryRun:Bool, configure:HXProject->Void, prepare:PlatformTarget->Void):Void
+	{
+		var previousCommand = fixture.command;
+		fixture.command = command;
 		var parsed:HXProject = fixture.parse(xml);
+		fixture.command = previousCommand;
 		parsed.templatePaths.unshift(templates());
 
 		// Without a build number the tools count builds in a ".build" file, starting at 1
@@ -69,47 +114,60 @@ class PlatformFixture
 
 		if (fixture.target == ANDROID)
 		{
-			// The Android target only checks that these folders exist
+			// The Android target only checks that these folders exist, and reads the NDK's version from
+			// its source.properties, which gives the Gradle files their ndkVersion lines
 			FileSystem.createDirectory(Path.combine(fixture.directory, "android-sdk/build-tools/35.0.0"));
 			FileSystem.createDirectory(Path.combine(fixture.directory, "android-ndk"));
+			File.saveContent(Path.combine(fixture.directory, "android-ndk/source.properties"), "Pkg.Desc = Android NDK\nPkg.Revision = " + ANDROID_NDK_VERSION + "\n");
 
 			parsed.environment.set("ANDROID_SETUP", "true");
 			parsed.environment.set("ANDROID_SDK", Path.combine(fixture.directory, "android-sdk"));
 			parsed.environment.set("ANDROID_NDK_ROOT", Path.combine(fixture.directory, "android-ndk"));
 		}
 
-		if (fixture.target == IOS)
+		if (fixture.target == IOS || fixture.target == TVOS)
 		{
-			// Otherwise the iOS target asks Xcode for its SDK version
+			// Otherwise the iOS and tvOS targets ask Xcode for their SDK versions
 			parsed.environment.set("IPHONE_VER", "17.0");
+			parsed.environment.set("TVOS_VER", "17.0");
 		}
 
 		if (configure != null) configure(parsed);
 
+		if (fixture.target == IOS)
+		{
+			// The iOS target reads the TLS build file of the hxcpp an application is built with.
+			// Unless a test gives that hxcpp, one without the file stands in, so the haxelib
+			// command doesn't run and the output doesn't depend on the hxcpp installed.
+			var buildLibrary = parsed.config.getString("cpp.buildLibrary", "hxcpp");
+			if (!Haxelib.pathOverrides.exists(buildLibrary)) fixture.addHaxelib(buildLibrary, "<project />");
+		}
+
 		var cwd = Sys.getCwd();
-		var dryRun = System.dryRun;
+		var previousDryRun = System.dryRun;
 		var mute = Log.mute;
 
 		Sys.setCwd(fixture.directory);
-		System.dryRun = true;
-		Log.mute = true;
+		System.dryRun = dryRun;
+		Log.mute = mute;
 		Haxelib.pathOverrides.set("lime", LimeRepo.path());
 
 		try
 		{
-			platform = create(parsed);
+			platform = create(parsed, command);
+			if (prepare != null) prepare(platform);
 			platform.execute([]);
 		}
 		catch (e:Dynamic)
 		{
 			Sys.setCwd(cwd);
-			System.dryRun = dryRun;
+			System.dryRun = previousDryRun;
 			Log.mute = mute;
 			throw e;
 		}
 
 		Sys.setCwd(cwd);
-		System.dryRun = dryRun;
+		System.dryRun = previousDryRun;
 		Log.mute = mute;
 	}
 
@@ -164,6 +222,33 @@ class PlatformFixture
 		}
 
 		return value.toString();
+	}
+
+	/**
+		Whether a warning that contains `text` was printed since `forgetWarnings(text)`. The step must
+		have run with `mute` set to false.
+	**/
+	public static function warned(text:String):Bool
+	{
+		for (warning in @:privateAccess Log.sentWarnings.keys())
+		{
+			if (warning.indexOf(text) > -1) return true;
+		}
+
+		return false;
+	}
+
+	/**
+		Forgets the warnings that contain `text`, so `warned(text)` reads only what a later step prints.
+	**/
+	public static function forgetWarnings(text:String):Void
+	{
+		var sent = @:privateAccess Log.sentWarnings;
+
+		for (warning in [for (key in sent.keys()) key])
+		{
+			if (warning.indexOf(text) > -1) sent.remove(warning);
+		}
 	}
 
 	/**
@@ -227,16 +312,17 @@ class PlatformFixture
 		return windows;
 	}
 
-	private function create(parsed:HXProject):PlatformTarget
+	private function create(parsed:HXProject, command:String):PlatformTarget
 	{
 		return switch (fixture.target)
 		{
-			case ANDROID: new AndroidPlatform("update", parsed, fixture.targetFlags);
-			case HTML5: new HTML5Platform("update", parsed, fixture.targetFlags);
-			case IOS: new IOSPlatform("update", parsed, fixture.targetFlags);
-			case LINUX: new LinuxPlatform("update", parsed, fixture.targetFlags);
-			case MAC: new MacPlatform("update", parsed, fixture.targetFlags);
-			case WINDOWS: new WindowsPlatform("update", parsed, fixture.targetFlags);
+			case ANDROID: new AndroidPlatform(command, parsed, fixture.targetFlags);
+			case HTML5: new HTML5Platform(command, parsed, fixture.targetFlags);
+			case IOS: new IOSPlatform(command, parsed, fixture.targetFlags);
+			case LINUX: new LinuxPlatform(command, parsed, fixture.targetFlags);
+			case MAC: new MacPlatform(command, parsed, fixture.targetFlags);
+			case TVOS: new TVOSPlatform(command, parsed, fixture.targetFlags);
+			case WINDOWS: new WindowsPlatform(command, parsed, fixture.targetFlags);
 			default: throw "No platform fixture for " + Std.string(fixture.target);
 		}
 	}

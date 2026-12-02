@@ -220,6 +220,12 @@ class AssetLibrary
 		}
 	}
 
+	/**
+		Gets the sound `id` for streaming: an `AudioBuffer` that an `AudioSource`
+		decodes as it plays rather than all at once, as
+		`AudioBuffer.fromFileStream` makes it. A sound this library has cached,
+		decoded, is given instead, and the streamed one isn't cached.
+	**/
 	public function getAudioBufferStream(id:String):AudioBuffer
 	{
 		if (cachedAudioBuffers.exists(id))
@@ -319,12 +325,12 @@ class AssetLibrary
 		}
 		else if (cachedBytes.exists(id))
 		{
-			// A bundle's font, decoded the first time it is asked for
+			// A bundle's font, decoded the first time it is asked for. Its bytes are
+			// kept, as a bundled asset has no file to read them from again.
 			var font = Font.fromBytes(cachedBytes.get(id));
 
 			if (font != null)
 			{
-				cachedBytes.remove(id);
 				cachedFonts.set(id, font);
 			}
 
@@ -352,12 +358,12 @@ class AssetLibrary
 		}
 		else if (cachedBytes.exists(id))
 		{
-			// A bundle's image, decoded the first time it is asked for
+			// A bundle's image, decoded the first time it is asked for. Its bytes are
+			// kept, as a bundled asset has no file to read them from again.
 			var image = Image.fromBytes(cachedBytes.get(id));
 
 			if (image != null)
 			{
-				cachedBytes.remove(id);
 				cachedImages.set(id, image);
 			}
 
@@ -427,7 +433,9 @@ class AssetLibrary
 				|| cachedFonts.exists(id);
 
 			case IMAGE:
-				cachedImages.exists(id) || cachedBytes.exists(id);
+				// A bundled image's bytes decode in the browser later, so getImage() can't have it
+				// until load() or loadImage() has decoded it (#2534)
+				cachedImages.exists(id);
 
 			case MUSIC, SOUND:
 				cachedAudioBuffers.exists(id) || cachedBytes.exists(id);
@@ -481,6 +489,9 @@ class AssetLibrary
 		if (promise == null)
 		{
 			promise = new Promise<AssetLibrary>();
+			// What this load starts reports to it only while it is the library's load, not after unload()
+			var loading = promise;
+			bytesLoaded = 0;
 			bytesLoadedCache = new Map();
 
 			assetsLoaded = 0;
@@ -498,41 +509,41 @@ class AssetLibrary
 						assetsTotal++;
 
 						var future = loadBytes(id);
-						future.onProgress(load_onProgress.bind(id));
-						future.onError(load_onError.bind(id));
-						future.onComplete(loadBytes_onComplete.bind(id));
+						future.onProgress(__ifLoadingProgress(loading, load_onProgress.bind(id)));
+						future.onError(__ifLoading(loading, load_onError.bind(id)));
+						future.onComplete(__ifLoading(loading, loadBytes_onComplete.bind(id)));
 
 					case FONT:
 						assetsTotal++;
 
 						var future = loadFont(id);
-						future.onProgress(load_onProgress.bind(id));
-						future.onError(load_onError.bind(id));
-						future.onComplete(loadFont_onComplete.bind(id));
+						future.onProgress(__ifLoadingProgress(loading, load_onProgress.bind(id)));
+						future.onError(__ifLoading(loading, load_onError.bind(id)));
+						future.onComplete(__ifLoading(loading, loadFont_onComplete.bind(id)));
 
 					case IMAGE:
 						assetsTotal++;
 
 						var future = loadImage(id);
-						future.onProgress(load_onProgress.bind(id));
-						future.onError(load_onError.bind(id));
-						future.onComplete(loadImage_onComplete.bind(id));
+						future.onProgress(__ifLoadingProgress(loading, load_onProgress.bind(id)));
+						future.onError(__ifLoading(loading, load_onError.bind(id)));
+						future.onComplete(__ifLoading(loading, loadImage_onComplete.bind(id)));
 
 					case MUSIC, SOUND:
 						assetsTotal++;
 
 						var future = loadAudioBuffer(id);
-						future.onProgress(load_onProgress.bind(id));
-						future.onError(loadAudioBuffer_onError.bind(id));
-						future.onComplete(loadAudioBuffer_onComplete.bind(id));
+						future.onProgress(__ifLoadingProgress(loading, load_onProgress.bind(id)));
+						future.onError(__ifLoading(loading, loadAudioBuffer_onError.bind(id)));
+						future.onComplete(__ifLoading(loading, loadAudioBuffer_onComplete.bind(id)));
 
 					case TEXT:
 						assetsTotal++;
 
 						var future = loadText(id);
-						future.onProgress(load_onProgress.bind(id));
-						future.onError(load_onError.bind(id));
-						future.onComplete(loadText_onComplete.bind(id));
+						future.onProgress(__ifLoadingProgress(loading, load_onProgress.bind(id)));
+						future.onError(__ifLoading(loading, load_onError.bind(id)));
+						future.onComplete(__ifLoading(loading, loadText_onComplete.bind(id)));
 
 					default:
 				}
@@ -559,11 +570,25 @@ class AssetLibrary
 		}
 		if (classTypes.exists(id))
 		{
+			#if (!flash && !(js && html5))
+			// Decoded on a worker, as loading by path is
+			return @:privateAccess AudioBuffer.__decodeOnWorker(cast(Type.createInstance(classTypes.get(id), []), Bytes));
+			#else
 			return Future.withValue(AudioBuffer.fromBytes(cast(Type.createInstance(classTypes.get(id), []), Bytes)));
+			#end
 		}
 		else if (cachedBytes.exists(id))
 		{
+			#if (!flash && !(js && html5))
+			// A bundle's sound, decoded on a worker and kept as getAudioBuffer() keeps it
+			return @:privateAccess AudioBuffer.__decodeOnWorker(cachedBytes.get(id)).then(function(buffer)
+			{
+				if (buffer != null) cachedAudioBuffers.set(id, buffer);
+				return Future.withValue(buffer);
+			});
+			#else
 			return Future.withValue(getAudioBuffer(id));
+			#end
 		}
 		else
 		{
@@ -578,6 +603,11 @@ class AssetLibrary
 		}
 	}
 
+	/**
+		Loads the sound `id` for streaming, as `getAudioBufferStream` gets it. A
+		file or URL is opened as `AudioBuffer.loadFromFileStream` opens it, so a
+		sound can start playing before all of it has downloaded.
+	**/
 	public function loadAudioBufferStream(id:String):Future<AudioBuffer>
 	{
 		if (cachedAudioBuffers.exists(id))
@@ -659,9 +689,11 @@ class AssetLibrary
 		}
 		else if (cachedBytes.exists(id))
 		{
+			// Kept as getFont() keeps it, and failed, with nothing cached, when it doesn't decode
 			return Font.loadFromBytes(cachedBytes.get(id)).then(function(font)
 			{
-				cachedBytes.remove(id);
+				if (font == null) return cast Future.withError("The font \"" + id + "\" doesn't decode");
+
 				cachedFonts.set(id, font);
 				return Future.withValue(font);
 			});
@@ -718,9 +750,11 @@ class AssetLibrary
 		}
 		else if (cachedBytes.exists(id))
 		{
+			// Kept as getImage() keeps it, and failed, with nothing cached, when it doesn't decode
 			return Image.loadFromBytes(cachedBytes.get(id)).then(function(image)
 			{
-				cachedBytes.remove(id);
+				if (image == null) return cast Future.withError("The image \"" + id + "\" doesn't decode");
+
 				cachedImages.set(id, image);
 				return Future.withValue(image);
 			});
@@ -781,6 +815,23 @@ class AssetLibrary
 		#end
 	}
 
+	// A handler of one load() that does nothing once unload() has ended that load
+	@:noCompletion private function __ifLoading<T>(loading:Promise<AssetLibrary>, handler:T->Void):T->Void
+	{
+		return function(value:T):Void
+		{
+			if (promise == loading) handler(value);
+		};
+	}
+
+	@:noCompletion private function __ifLoadingProgress(loading:Promise<AssetLibrary>, handler:Int->Int->Void):Int->Int->Void
+	{
+		return function(loaded:Int, total:Int):Void
+		{
+			if (promise == loading) handler(loaded, total);
+		};
+	}
+
 	@:noCompletion private function __assetLoaded(id:String):Void
 	{
 		assetsLoaded++;
@@ -823,9 +874,9 @@ class AssetLibrary
 		}
 	}
 
-	@:noCompletion private function __cacheBreak(path:String):String
+	@:noCompletion private function __cacheBreak(path:String, version:String = null):String
 	{
-		return Assets.__cacheBreak(path);
+		return Assets.__cacheBreak(path, version);
 	}
 
 	@:noCompletion private function __fromBundle(bundle:AssetBundle, manifest:AssetManifest = null):Void
@@ -890,16 +941,19 @@ class AssetLibrary
 
 			if (Reflect.hasField(asset, "path"))
 			{
-				paths.set(id, __cacheBreak(__resolvePath(__underBasePath(basePath, Reflect.field(asset, "path")))));
+				paths.set(id, __cacheBreak(__resolvePath(__underBasePath(basePath, Reflect.field(asset, "path"))), Reflect.field(asset, "version")));
 			}
 
 			if (Reflect.hasField(asset, "pathGroup"))
 			{
 				pathGroup = Reflect.field(asset, "pathGroup");
+				// The version of each path in the group, from its content
+				var versionGroup:Array<String> = Reflect.field(asset, "versionGroup");
 
 				for (i in 0...pathGroup.length)
 				{
-					pathGroup[i] = __cacheBreak(__resolvePath(__underBasePath(basePath, pathGroup[i])));
+					pathGroup[i] = __cacheBreak(__resolvePath(__underBasePath(basePath, pathGroup[i])),
+						versionGroup != null && i < versionGroup.length ? versionGroup[i] : null);
 				}
 
 				pathGroups.set(id, pathGroup);

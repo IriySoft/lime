@@ -348,6 +348,144 @@ class ConditionalsTest extends Test
 		Assert.isFalse(fixture.parse(xml).defines.exists("buildOrTest"));
 	}
 
+	// Conditions read as Haxe's #if reads them: && is "and", ! is "not", and parentheses group
+	public function testConditionsTakeAndNotAndParentheses():Void
+	{
+		var project = fixture.parse('<project>
+			<set name="red" />
+			<set name="red-and-red" if="red &amp;&amp; red" />
+			<set name="red-and-green" if="red &amp;&amp; green" />
+			<set name="not-green" if="!green" />
+			<set name="not-red" if="!red" />
+			<set name="red-or-green" if="(red || green)" />
+			<set name="not-both" if="!(red green)" />
+			<set name="grouped" if="(green || red) &amp;&amp; !green" />
+			<set name="single-bar" if="green | red" />
+			<set name="no-spaces" if="!green&amp;&amp;(red||green)" />
+		</project>');
+
+		Assert.isTrue(project.defines.exists("red-and-red"));
+		Assert.isFalse(project.defines.exists("red-and-green"));
+		Assert.isTrue(project.defines.exists("not-green"));
+		Assert.isFalse(project.defines.exists("not-red"));
+		Assert.isTrue(project.defines.exists("red-or-green"));
+		Assert.isTrue(project.defines.exists("not-both"));
+		Assert.isTrue(project.defines.exists("grouped"));
+		Assert.isTrue(project.defines.exists("single-bar"));
+		Assert.isTrue(project.defines.exists("no-spaces"));
+	}
+
+	// "And" comes before "or", as in Haxe: "red || green blue" is "red || (green blue)"
+	public function testAndComesBeforeOr():Void
+	{
+		var project = fixture.parse('<project>
+			<set name="red" />
+			<set name="spaces" if="red || green blue" />
+			<set name="ands" if="green &amp;&amp; blue || red" />
+			<set name="grouped" if="(red || green) blue" />
+		</project>');
+
+		Assert.isTrue(project.defines.exists("spaces"));
+		Assert.isTrue(project.defines.exists("ands"));
+		Assert.isFalse(project.defines.exists("grouped"));
+	}
+
+	public function testUnlessTakesTheSameConditions():Void
+	{
+		var project = fixture.parse('<project>
+			<set name="red" />
+			<set name="unless-not-green" unless="!green" />
+			<set name="unless-red-and-green" unless="red &amp;&amp; green" />
+			<set name="unless-grouped" unless="!(green || blue)" />
+		</project>');
+
+		Assert.isFalse(project.defines.exists("unless-not-green"));
+		Assert.isTrue(project.defines.exists("unless-red-and-green"));
+		Assert.isFalse(project.defines.exists("unless-grouped"));
+	}
+
+	// A condition that can't be read is false, rather than read as names that aren't set
+	public function testAConditionThatCannotBeReadIsFalse():Void
+	{
+		var project = fixture.parse('<project>
+			<set name="red" />
+			<set name="unbalanced" if="(red" />
+			<set name="closed-early" if="red)" />
+			<set name="single-ampersand" if="red &amp; red" />
+			<set name="dangling-not" if="red !" />
+			<set name="empty" if="" />
+		</project>');
+
+		Assert.isFalse(project.defines.exists("unbalanced"));
+		Assert.isFalse(project.defines.exists("closed-early"));
+		Assert.isFalse(project.defines.exists("single-ampersand"));
+		Assert.isFalse(project.defines.exists("dangling-not"));
+		Assert.isTrue(project.defines.exists("empty"));
+	}
+
+	// <, <=, > and >= compare versions part by part, and numbers as numbers
+	public function testComparisonsTakeVersionsAndNumbers():Void
+	{
+		var project = fixture.parse('<project>
+			<set name="version" value="9.2.0" />
+			<set name="haxe" value="4.005" />
+			<set name="name" value="beta" />
+			<set name="v-below-10" if="$${$${version} &lt; 10.0.0}" />
+			<set name="v-below-9.10" if="$${$${version} &lt; 9.10.0}" />
+			<set name="v-at-least-9.2" if="$${$${version} >= 9.2}" />
+			<set name="v-above-9.1.9" if="$${$${version} > 9.1.9}" />
+			<set name="ten-below-four" if="$${10.0.0 &lt; 4}" />
+			<set name="haxe-below-4.1" if="$${$${haxe} &lt; 4.1}" />
+			<set name="haxe-at-most-4.005" if="$${$${haxe} &lt;= 4.005}" />
+			<set name="twenty-above-three" if="$${20 > 3}" />
+			<set name="text-after-alpha" if="$${$${name} > alpha}" />
+		</project>');
+
+		Assert.isTrue(project.defines.exists("v-below-10"));
+		Assert.isTrue(project.defines.exists("v-below-9.10"));
+		Assert.isTrue(project.defines.exists("v-at-least-9.2"));
+		Assert.isTrue(project.defines.exists("v-above-9.1.9"));
+		Assert.isFalse(project.defines.exists("ten-below-four"));
+		Assert.isTrue(project.defines.exists("haxe-below-4.1"));
+		Assert.isTrue(project.defines.exists("haxe-at-most-4.005"));
+		Assert.isTrue(project.defines.exists("twenty-above-three"));
+		Assert.isTrue(project.defines.exists("text-after-alpha"));
+	}
+
+	// A haxelib's version define can hold a pre-release, such as 10.0.0-alpha.1, which is compared as
+	// a version too: its numbers first, then, as semver orders them, a pre-release before its release.
+	// What follows a + is build metadata, which doesn't order versions (#2610)
+	public function testComparisonsTakePreReleaseVersions():Void
+	{
+		var project = fixture.parse('<project>
+			<set name="alpha" value="10.0.0-alpha.1" />
+			<set name="rc" value="9.5.0-rc.1" />
+			<set name="alpha-after-9.5" if="$${$${alpha} > 9.5.0}" />
+			<set name="alpha-below-9.5" if="$${$${alpha} &lt; 9.5.0}" />
+			<set name="rc-below-release" if="$${$${rc} &lt; 9.5.0}" />
+			<set name="rc-at-least-release" if="$${$${rc} >= 9.5.0}" />
+			<set name="rc-after-9.4" if="$${$${rc} > 9.4.9}" />
+			<set name="rc1-below-rc2" if="$${$${rc} &lt; 9.5.0-rc.2}" />
+			<set name="rc2-below-rc10" if="$${9.5.0-rc.2 &lt; 9.5.0-rc.10}" />
+			<set name="alpha-below-beta" if="$${9.5.0-alpha &lt; 9.5.0-beta}" />
+			<set name="numbers-below-names" if="$${9.5.0-1 &lt; 9.5.0-alpha}" />
+			<set name="build-is-release" if="$${9.5.0+build.7 >= 9.5.0}" />
+			<set name="build-not-after-release" if="$${9.5.0+build.7 > 9.5.0}" />
+		</project>');
+
+		Assert.isTrue(project.defines.exists("alpha-after-9.5"), "10.0.0-alpha.1 comes after 9.5.0");
+		Assert.isFalse(project.defines.exists("alpha-below-9.5"), "10.0.0-alpha.1 comes after 9.5.0");
+		Assert.isTrue(project.defines.exists("rc-below-release"), "9.5.0-rc.1 comes before 9.5.0");
+		Assert.isFalse(project.defines.exists("rc-at-least-release"), "9.5.0-rc.1 comes before 9.5.0");
+		Assert.isTrue(project.defines.exists("rc-after-9.4"), "9.5.0-rc.1 comes after 9.4.9");
+		Assert.isTrue(project.defines.exists("rc1-below-rc2"), "rc.1 comes before rc.2");
+		Assert.isTrue(project.defines.exists("rc2-below-rc10"), "numeric identifiers are compared as numbers");
+		Assert.isTrue(project.defines.exists("alpha-below-beta"), "other identifiers are compared as text");
+		Assert.isTrue(project.defines.exists("numbers-below-names"), "a numeric identifier comes before a named one");
+		Assert.isTrue(project.defines.exists("build-is-release"), "build metadata doesn't order versions");
+		Assert.isFalse(project.defines.exists("build-not-after-release"), "build metadata doesn't order versions");
+	}
+
 	// "${project.command}, ${project.target}, ${project.host}"
 	public function testBuildInfoNamesTheCommandTargetAndHost():Void
 	{

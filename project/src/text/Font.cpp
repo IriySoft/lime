@@ -3,7 +3,9 @@
 #include <system/System.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <list>
+#include <map>
 #include <vector>
 
 #ifdef LIME_FREETYPE
@@ -181,6 +183,87 @@ namespace {
 
 		kerning () { }
 		kerning (int l, int r, int x, int y) : l_glyph (l), r_glyph (r), x (x), y (y) { }
+
+	};
+
+
+	// The left and right glyphs of each pair in the sfnt kern subtables FreeType
+	// reads kerning from, read the way tt_face_load_kern reads them: version 0
+	// subtables of format 0 for horizontal kerning, at most 32, with broken
+	// lengths and counts cut to the table. False where the face isn't sfnt.
+	static bool GetKerningPairs (FT_Face face, std::vector<std::pair<FT_UInt, FT_UInt> >& pairs) {
+
+		if (!FT_IS_SFNT (face)) return false;
+
+		FT_ULong tableSize = 0;
+
+		if (FT_Load_Sfnt_Table (face, FT_MAKE_TAG ('k', 'e', 'r', 'n'), 0, NULL, &tableSize) != 0 || tableSize < 4) {
+
+			// No kern table, so FreeType has no pairs either
+			return true;
+
+		}
+
+		std::vector<FT_Byte> table (tableSize);
+
+		if (FT_Load_Sfnt_Table (face, FT_MAKE_TAG ('k', 'e', 'r', 'n'), 0, &table[0], &tableSize) != 0) {
+
+			return false;
+
+		}
+
+		const FT_Byte* p = &table[0];
+		const FT_Byte* limit = p + tableSize;
+		FT_UInt numTables = (p[2] << 8) | p[3];
+		p += 4;
+
+		if (numTables > 32) numTables = 32;
+
+		for (FT_UInt n = 0; n < numTables; n++) {
+
+			if (p + 6 > limit) break;
+
+			const FT_Byte* next = p;
+			FT_UInt length = (p[2] << 8) | p[3];
+			FT_UInt coverage = (p[4] << 8) | p[5];
+			p += 6;
+
+			if (length <= 6 + 8) break;
+
+			next += length;
+			if (next > limit) next = limit;
+
+			if ((coverage >> 8) == 0 && (coverage & 3U) == 0x0001 && p + 8 <= next) {
+
+				FT_UInt numPairs = (p[0] << 8) | p[1];
+				p += 8;
+
+				if ((next - p) < 6 * (int)numPairs) numPairs = (FT_UInt)((next - p) / 6);
+
+				for (FT_UInt i = 0; i < numPairs; i++, p += 6) {
+
+					pairs.push_back (std::make_pair ((FT_UInt)((p[0] << 8) | p[1]), (FT_UInt)((p[2] << 8) | p[3])));
+
+				}
+
+			}
+
+			p = next;
+
+		}
+
+		return true;
+
+	}
+
+
+	struct kerning_order_predicate {
+
+		bool operator () (const kerning& a, const kerning& b) const {
+
+			return a.l_glyph != b.l_glyph ? a.l_glyph < b.l_glyph : a.r_glyph < b.r_glyph;
+
+		}
 
 	};
 
@@ -531,7 +614,52 @@ namespace lime {
 		std::sort (glyphs.begin (), glyphs.end (), glyph_sort_predicate ());
 
 		std::vector<kerning>  kern;
-		if (FT_HAS_KERNING (((FT_Face)face))) {
+		std::vector<std::pair<FT_UInt, FT_UInt> > kerningPairs;
+
+		if (FT_HAS_KERNING (((FT_Face)face)) && GetKerningPairs ((FT_Face)face, kerningPairs)) {
+
+			// Only the pairs the kern table lists can have a value, so FreeType
+			// is asked about those, for each character that maps to their glyphs
+			std::map<FT_UInt, std::vector<int> > positions;
+			int n = glyphs.size ();
+			FT_Vector v;
+
+			for (i = 0; i < n; i++) {
+
+				positions[glyphs[i]->index].push_back (i);
+
+			}
+
+			std::sort (kerningPairs.begin (), kerningPairs.end ());
+			kerningPairs.erase (std::unique (kerningPairs.begin (), kerningPairs.end ()), kerningPairs.end ());
+
+			for (size_t k = 0; k < kerningPairs.size (); k++) {
+
+				std::map<FT_UInt, std::vector<int> >::iterator left = positions.find (kerningPairs[k].first);
+				std::map<FT_UInt, std::vector<int> >::iterator right = positions.find (kerningPairs[k].second);
+
+				if (left == positions.end () || right == positions.end ()) continue;
+
+				FT_Get_Kerning ((FT_Face)face, kerningPairs[k].first, kerningPairs[k].second, FT_KERNING_DEFAULT, &v);
+
+				if (v.x == 0 && v.y == 0) continue;
+
+				for (size_t a = 0; a < left->second.size (); a++) {
+
+					for (size_t b = 0; b < right->second.size (); b++) {
+
+						kern.push_back (kerning (left->second[a], right->second[b], v.x, v.y));
+
+					}
+
+				}
+
+			}
+
+			// In the order the loop over every pair gave
+			std::sort (kern.begin (), kern.end (), kerning_order_predicate ());
+
+		} else if (FT_HAS_KERNING (((FT_Face)face))) {
 
 			int n = glyphs.size ();
 			FT_Vector v;
@@ -664,7 +792,8 @@ namespace lime {
 			alloc_field (ret, val_id ("is_bold"), alloc_bool (((FT_Face)face)->style_flags & FT_STYLE_FLAG_BOLD));
 			alloc_field (ret, val_id ("num_glyphs"), alloc_int (num_glyphs));
 			alloc_field (ret, val_id ("family_name"), family_name == NULL ? alloc_null () : alloc_wstring (family_name));
-			alloc_field (ret, val_id ("style_name"), alloc_string (((FT_Face)face)->style_name));
+			// Null where the font has none, which alloc_string can't take (#2596)
+			alloc_field (ret, val_id ("style_name"), ((FT_Face)face)->style_name == NULL ? alloc_null () : alloc_string (((FT_Face)face)->style_name));
 			alloc_field (ret, val_id ("em_size"), alloc_int (((FT_Face)face)->units_per_EM));
 			alloc_field (ret, val_id ("ascend"), alloc_int (calculatedAscender));
 			alloc_field (ret, val_id ("descend"), alloc_int (calculatedDescender));
@@ -798,7 +927,7 @@ namespace lime {
 			// 'kerning' field
 			if (FT_HAS_KERNING (((FT_Face)face))) {
 
-				hl_varray* _kerning = (hl_varray*)hl_alloc_array (&hlt_i32, kern.size ());
+				hl_varray* _kerning = (hl_varray*)hl_alloc_array (&hlt_dynobj, kern.size ());
 				vdynamic** _kerningData = hl_aptr (_kerning, vdynamic*);
 
 				for (i = 0; i < kern.size(); i++) {
@@ -1501,9 +1630,30 @@ namespace lime {
 			{
 				FT_Bitmap bitmap = ((FT_Face)face)->glyph->bitmap;
 
+				// FT_LOAD_RENDER in the flags renders while loading, in the mode the
+				// load target names, which FT_Render_Glyph then leaves: 1-bit for
+				// MONO, three bytes a pixel for LCD. Each is read as RenderGlyph
+				// reads it, where every bitmap was read as 8-bit grey, past the end
+				// of 1-bit ones (#2582)
 				int height = bitmap.rows;
-				int width = bitmap.width;
+				int width;
 				int pitch = bitmap.pitch;
+
+				switch (bitmap.pixel_mode)
+				{
+					case FT_PIXEL_MODE_LCD:
+						width = bitmap.width / 3;
+						break;
+
+					case FT_PIXEL_MODE_MONO:
+					case FT_PIXEL_MODE_GRAY:
+					case FT_PIXEL_MODE_BGRA:
+						width = bitmap.width;
+						break;
+
+					default:
+						return 0;
+				}
 
 				if (width == 0 || height == 0)
 					return 0;
@@ -1529,19 +1679,44 @@ namespace lime {
 
 				unsigned char *position = &data->data;
 
-				//Copy the bitmap data row by row, copying each RGB triplet and adding padding for 32-bit alignment
+				//Copy the bitmap data row by row, as white with the coverage as alpha, or a colour bitmap's own colours
 				for (int i = 0; i < height; i++)
 				{
+					// A negative pitch has the bottom row first
+					const unsigned char *row = pitch >= 0 ? bitmap.buffer + i * pitch : bitmap.buffer + (height - 1 - i) * -pitch;
+
 					for (int j = 0; j < width; j++)
 					{
-						unsigned char a = bitmap.buffer[i * pitch + j];
+						unsigned char r = 255, g = 255, b = 255, a;
+
+						switch (bitmap.pixel_mode)
+						{
+							case FT_PIXEL_MODE_LCD:
+								a = (row[j * 3 + 0] + row[j * 3 + 1] + row[j * 3 + 2]) / 3;
+								break;
+
+							case FT_PIXEL_MODE_MONO:
+								a = (row[j >> 3] & (0x80 >> (j & 7))) ? 255 : 0;
+								break;
+
+							case FT_PIXEL_MODE_GRAY:
+								a = row[j];
+								break;
+
+							default: // FT_PIXEL_MODE_BGRA
+								b = row[j * 4 + 0];
+								g = row[j * 4 + 1];
+								r = row[j * 4 + 2];
+								a = row[j * 4 + 3];
+								break;
+						}
 
 						//Red
-						position[(i * width + j) * 4 + 0] = 255;
+						position[(i * width + j) * 4 + 0] = r;
 						//Green
-						position[(i * width + j) * 4 + 1] = 255;
+						position[(i * width + j) * 4 + 1] = g;
 						//Blue
-						position[(i * width + j) * 4 + 2] = 255;
+						position[(i * width + j) * 4 + 2] = b;
 						//Alpha
 						position[(i * width + j) * 4 + 3] = a;
 					}
@@ -1580,17 +1755,31 @@ namespace lime {
 
 	int Font::RenderGlyphs (const int* indices, int numIndices, Bytes *bytes) {
 
-		int offset = 0;
+		int startLength = bytes->length;
+		int size = 0;
 		int totalOffset = 4;
 		uint32_t count = 0;
 
+		// Each glyph is rendered aside and appended to bytes, which grows by
+		// doubling: growing it to fit each glyph in turn copied everything
+		// rendered so far for every glyph
+		Bytes glyph;
+
 		for (int i = 0; i < numIndices; i++) {
 
-			offset = RenderGlyph (indices[i], bytes, totalOffset);
+			size = RenderGlyph (indices[i], &glyph, 0);
 
-			if (offset > 0) {
+			if (size > 0) {
 
-				totalOffset += offset;
+				if (bytes->length < totalOffset + size) {
+
+					int grown = bytes->length * 2;
+					bytes->Resize (grown > totalOffset + size ? grown : totalOffset + size);
+
+				}
+
+				memcpy (bytes->b + totalOffset, glyph.b, size);
+				totalOffset += size;
 				count++;
 
 			}
@@ -1598,6 +1787,16 @@ namespace lime {
 		}
 
 		if (count > 0) {
+
+			// The glyphs' length, as growing to fit each one gave, or the length
+			// bytes had to start with if that's more
+			int length = totalOffset > startLength ? totalOffset : startLength;
+
+			if (bytes->length != length) {
+
+				bytes->Resize (length);
+
+			}
 
 			*(uint32_t*)(bytes->b) = count;
 
@@ -1658,6 +1857,29 @@ namespace lime {
 		}
 		FT_Done_MM_Var((FT_Library)library, axes);
 		return applied;
+	}
+
+	std::string Font::GetVariations ()
+	{
+		std::string result;
+		FT_MM_Var* axes = 0;
+		if (!face || FT_Get_MM_Var((FT_Face)face, &axes) != 0 || !axes) return result;
+		std::vector<FT_Fixed> coordinates(axes->num_axis);
+		if (FT_Get_Var_Design_Coordinates((FT_Face)face, axes->num_axis, coordinates.data()) == 0) {
+			for (FT_UInt i = 0; i < axes->num_axis; ++i) {
+				// Written out exactly, 16.16 as a whole number and 16 decimal places, and with a point whatever
+				// the locale, as Cairo reads them back
+				FT_ULong tag = axes->axis[i].tag;
+				FT_Fixed value = coordinates[i];
+				unsigned long long magnitude = value < 0 ? (unsigned long long)(-(long long)value) : (unsigned long long)value;
+				char text[64];
+				snprintf(text, sizeof(text), "%s%c%c%c%c=%s%llu.%016llu", i > 0 ? "," : "", (char)((tag >> 24) & 0xFF), (char)((tag >> 16) & 0xFF),
+					(char)((tag >> 8) & 0xFF), (char)(tag & 0xFF), value < 0 ? "-" : "", magnitude >> 16, (magnitude & 0xFFFF) * 152587890625ULL);
+				result += text;
+			}
+		}
+		FT_Done_MM_Var((FT_Library)library, axes);
+		return result;
 	}
 
 	void Font::SetStemDarkening (bool enable)

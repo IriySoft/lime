@@ -121,9 +121,24 @@ namespace lime {
 
 		}
 
+		if (!file) {
+
+			// A copy of the encoded bytes, so that nothing below reads Haxe memory
+			data = new Bytes ();
+			data->Resize (resource->data->length);
+			memcpy (data->b, resource->data->b, resource->data->length);
+
+		}
+
+		// libpng only reads the encoded bytes and writes the image's own buffer,
+		// so the collector needn't wait for this thread: a decode on a worker
+		// thread otherwise holds up every collection until it finishes
+		System::GCEnterBlocking ();
+
 		// sets the point which libpng will jump back to in the case of an error
 		if (setjmp (png_jmpbuf (png_ptr))) {
 
+			System::GCExitBlocking ();
 			png_destroy_read_struct (&png_ptr, &info_ptr, (png_infopp)NULL);
 			if (file) lime::fclose (file);
 			if (data) delete data;
@@ -149,7 +164,7 @@ namespace lime {
 
 		} else {
 
-			buffer = ReadBuffer (resource->data->b, resource->data->length);
+			buffer = ReadBuffer (data->b, data->length);
 			png_set_read_fn (png_ptr, &buffer, user_read_data_fn);
 
 		}
@@ -183,7 +198,14 @@ namespace lime {
 
 			//png_set_bgr (png_ptr);
 
-			imageBuffer->Resize (width, height, 32);
+			// May step out of the blocking region to make the image's buffer, the Haxe
+			// buffer itself where that can be written from here
+			if (!imageBuffer->ResizeForDecode (width, height, 32)) {
+
+				// Too large for its size to be held, so nothing is decoded (#2564)
+				png_error (png_ptr, "image too large");
+
+			}
 
 			const unsigned int stride = imageBuffer->Stride ();
 			unsigned char *bytes = imageBuffer->data->buffer->b;
@@ -214,6 +236,8 @@ namespace lime {
 
 		if (file) lime::fclose (file);
 		if (data) delete data;
+
+		System::GCExitBlocking ();
 
 		return true;
 
@@ -268,7 +292,9 @@ namespace lime {
 		png_write_info (png_ptr, info_ptr);
 
 		bool do_alpha = (color_type == PNG_COLOR_TYPE_RGBA);
-		unsigned char* imageData = imageBuffer->data->buffer->b;
+		// From the view's start in its buffer, where the bytes ahead of a view
+		// partway into its buffer were encoded (#2642)
+		unsigned char* imageData = imageBuffer->data->buffer->b + imageBuffer->data->byteOffset;
 		int stride = imageBuffer->Stride ();
 
 		{
