@@ -59,7 +59,7 @@ All changes:
 - Added `VulkanRenderContext` and Haxe Vulkan bindings for instance, device, swapchain, command, descriptor, memory, and pipeline helpers.
 - Added Vulkan bootstrap logging, error details, MSAA resolve support, mapped memory helpers, and descriptor helpers.
 - Added the `vulkan` define, which makes Vulkan the default for windows that name no context type, and the `no-vulkan` define to build without Vulkan. Where Vulkan is not available, the window uses OpenGL.
-- Added the `software-gl` define, which falls back to OpenGL drawn in software, before Cairo, on Windows, macOS and Linux. Set `LIME_SOFTWARE_GL=1` to test it. OpenGL contexts drawn in software report `attributes.hardware` as `false`.
+- Added the `software-gl` define, which falls back to OpenGL drawn in software, before Cairo, on Windows, macOS and Linux. Set `LIME_SOFTWARE_GL=1` to test it. OpenGL contexts drawn in software report `attributes.hardware` as `false`. On Windows, `software-gl-on-demand` leaves out the two Mesa libraries, for an application that fetches them into its `mesa` folder when a machine needs them.
 - Added the `angle` define on macOS, where ANGLE gives an OpenGL ES 3.0 context on Metal in place of Apple's deprecated OpenGL. ANGLE comes from the `lime-angle` haxelib, for Apple silicon and Intel Macs, and needs macOS 13 or later. Its libraries go in the application bundle's `Contents/Frameworks`, as the tools now copy a `.dylib` dependency in an `ndll/Mac64` or `ndll/MacArm64` folder for the build's architecture there.
 - Added `<config:android vulkan-required="false" />` to let Vulkan applications install on devices without Vulkan, and `<config:android vulkan-version="..." />`.
 - Added configurable application frame timing with `FrameProfile`, `FrameOptions`, `VSyncMode`, busy-wait, time precision, and uncap controls.
@@ -118,6 +118,7 @@ All changes:
 - Added `GL.bindVertexBuffer()`, `vertexAttribFormat()`, `vertexAttribIFormat()`, `vertexAttribLFormat()`, `vertexAttribBinding()` and `vertexBindingDivisor()` for desktop OpenGL 4.3 and `ARB_vertex_attrib_binding` on Windows and Linux. They do nothing where the context doesn't have them (#2206).
 - Added `GL.pointSize()` for desktop OpenGL, the size of points drawn while `VERTEX_PROGRAM_POINT_SIZE` is disabled (#1211).
 - Added `GL.polygonMode()`, for wireframes on desktop OpenGL, with `GL.supportsPolygonMode` and the `POINT`, `LINE`, `FILL` and `POLYGON_MODE` constants.
+- Added a size in bytes to `bufferData()` in `WebGLRenderContext` and `WebGL2RenderContext` on native targets, as in WebGL, through the new `GLBufferDataSource` type, so `bufferData(target, size, usage)` makes an empty buffer on every target. Its contents are undefined until they are written, where WebGL fills it with zeros.
 - Added an `endian` argument to `Image.getPixels()`, as `setPixels()` has, so pixels can be read in the order `setPixels()` writes them back.
 - Added GIF decoding to `Image.fromBytes()`, `Image.fromFile()` and image assets on native targets, which decoded only PNG and JPEG there. The first frame is decoded, as Flash's `Loader` shows a GIF, with what it doesn't cover left transparent.
 - Added `Image.willReadFrequently`, which on HTML5 gives the image's canvas the option of that name, so reading its pixels with `getPixel()`, `getPixels()` or `copyPixels()` is much faster and drawing the canvas slower. Set on an image that has a canvas, it makes the canvas again with the same pixels. Other targets keep an image's pixels in memory already, so it stays `false` there (#1994).
@@ -204,6 +205,7 @@ All changes:
 - Changed the default Android target SDK to 36, which Google Play requires, with Android Gradle plugin 8.9.1 and Gradle 8.11.1. On Android 16, the back gesture and back key still reach the application as `APP_CONTROL_BACK`, and an Android application is a game by default (`android:appCategory="game"`), so it keeps its orientation on large screens.
 - Changed icons the tools scale down from larger images to average the pixels each one covers, rather than read four of them, so small icons come out smooth.
 - Added support for Android Gradle plugin 9 and Gradle 9, which removed `applicationVariants` and Groovy's SwingBuilder.
+- Changed Android builds to let Gradle use up to 2 GB of memory, where its default of 512 MB ran out packaging the native libraries of a large debug build. `<gradle-properties org.gradle.jvmargs="..." />` in `<config:android>` still sets another limit.
 - Changed native HTTP requests to look up names on a thread of their own on every platform.
 - Changed native HTTPS requests to check the server's certificate, against the system's trusted certificates (Mozilla's on iOS and tvOS). Set `HTTPRequest.verifyCertificates` to `false`, or define `lime-insecure-https`, for servers with self-signed certificates.
 - Changed static builds to use Lime's own mbedTLS rather than the one bundled with hxcpp.
@@ -399,10 +401,12 @@ All changes:
 - Fixed `AudioBuffer.dispose()` keeping the decoded samples and their OpenAL buffer on native targets.
 - Fixed a streamed `AudioSource` seeked before it plays replaying its first buffers, a seek starting it early, a `currentTime` set before `play()` being lost, and `currentTime` jumping to 0 at the end of a sound.
 - Fixed an `AudioSource` on native targets, streamed or not, being stopped, and completing, a few milliseconds before OpenAL had played its end, as its completion timer keeps to the clock, which is ahead of the output. It completes once OpenAL has stopped it, and one with a `length` that ends before its sound does stops at that length, as before (#838).
+- Fixed an `AudioSource` on native targets never completing when its `length` was set, while it played, to a time it had already played past, as it played on to the end of its data, and the same when its `pitch` changed once OpenAL had finished the sound (#2762).
 - Fixed sources playing one `AudioBuffer.fromVorbisFile()` buffer at once, as OpenFL's music does on two channels, reading and seeking one decoder between them, so each skipped what the others read and a seek moved them all.
 - Fixed asset libraries not preloading again on `load()` after `unload()`, `isLocal()` and `Assets.list()` giving ids that don't work, a corrupt manifest or bundle ending the application rather than failing `loadLibrary()`, `AssetManifest.parse()` losing the version and absolute paths, `AssetBundle.fromFile()` with a file it can't read, and `PackedAssetLibrary` `unload()`, `loadText()` with zip packs, loaders run before the pack loads, `isLocal()` giving every id, and getters and loaders throwing for an id the pack doesn't hold.
 - Fixed `<`, `<=`, `>` and `>=` in project.xml `${...}` comparisons comparing versions and numbers as text, so 9.2.0 came after 10.0.0.
 - Fixed project.xml `<haxelib path>` not being relative to its file, nested `<assets>` directories and `<binary>` and `<text>` types, `<window>` x, y and display, `if` and `unless` inside `<config>`, included files being read more than once, and an included file's defines not replacing earlier ones.
+- Fixed a project.xml `<config:...>` child element repeated with only text in it adding each value after the first twice, once as an object, which gave AndroidManifest.xml a bogus `<uses-permission>` line for a second `<permission>` and did the same to repeated iOS and tvOS `<linker-flags>` (#2804).
 - Fixed asset include and exclude patterns matching part of a file name, `if="js"` being false in HTML5 builds, WebAssembly embedding assets not marked to embed, project windows sharing their settings, and gzip packs.
 - Fixed titles and meta values with `&`, `<` or quotes breaking generated files, Android Gradle plugin versions of 10 and later, merged config lists losing values, and SVG icons sized only by a viewBox.
 - Fixed a haxelib with a path of its own, such as Lime in a local haxelib repository or one given with `--haxelib-NAME=`, leaving out its `extraParams.hxml`, which broke embedded sounds.
@@ -490,6 +494,7 @@ All changes:
 - Fixed `FileDialog` dialogs opened while another is open corrupting each other's paths and memory, as tinyfiledialogs keeps them in the same buffers. A dialog now opens once the one before it closes.
 - Fixed `AudioBuffer.readSamples()` of streamed buffers on two threads at once corrupting the list of open readers, so that reads failed or ended the application, and a read closing a reader another thread was decoding with.
 - Fixed `lime create project` from a haxelib install making a project that doesn't build, as the template's empty `Assets` folder wasn't in the package, and `lime create extension` leaving out the template's `.gitignore`.
+- Fixed a `Timer` made on another thread on native targets never running, or stopping the main thread on HashLink, as threads changed the list of running timers at once (#2628).
 
 8.3.2 (05/13/2026)
 ------------------
