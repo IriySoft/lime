@@ -1,6 +1,5 @@
 package lime._internal.backend.html5;
 
-import haxe.Json;
 import haxe.Timer;
 import js.html.webgl.RenderingContext;
 import js.html.CanvasElement;
@@ -367,16 +366,20 @@ class HTML5Window
 	}
 
 	/**
-		Fired when the elementSizeObserver detects the element size change.
-		Sets `elementSizeChanged` and `isObservedSizeValid` to true and requests frame from the parent application.
-		@param width Reported element width in pixels
-		@param height Reported element height in pixels
+		Fired when the `elementSizeObserver` detects the element size change.
+		Sets `elementSizeChanged` and `isObservedSizeValid` to `true` 
+		and requests frame from the parent application.
+		@param `width` reported element width in pixels
+		@param `height` reported element height in pixels
 	**/
 	function onResizeObserved(width: Int, height: Int): Void {
 		observedWidth = width;
 		observedHeight = height;
 		elementSizeChanged = true;
 		isObservedSizeValid = true;
+		#if lime_disable_window_scale_change
+		updateScale();
+		#end
 		if (parent.application != null) parent.application.requestFrame();
 	}
 
@@ -1376,6 +1379,9 @@ class HTML5Window
 	private function handleResizeEvent(event:js.html.Event):Void
 	{
 		primaryTouch = null;
+		#if lime_disable_window_scale_change
+		updateScale();
+		#end
 		updateSize();
 	}
 
@@ -1649,8 +1655,8 @@ class HTML5Window
 			if (rect.width > 0 && rect.height > 0)
 			{
 				var canvas2:CanvasElement = cast Browser.document.createElement("canvas");
-				canvas2.width = Math.floor(rect.width);
-				canvas2.height = Math.floor(rect.height);
+				canvas2.width = Std.int(rect.width);
+				canvas2.height = Std.int(rect.height);
 
 				var context = canvas2.getContext("2d");
 				context.drawImage(canvas, -rect.x, -rect.y);
@@ -2101,13 +2107,7 @@ class HTML5Window
 	#if !lime_disable_window_scale_change
 	private function watchDevicePixelRatio(?e:Dynamic):Void
 	{
-		scale = Browser.window.devicePixelRatio;
-		if (parent.__scale != scale)
-		{
-			parent.__scale = scale;
-			parent.onDisplayScaleChange.dispatch();
-			updateSize();
-		}
+		if (updateScale()) updateSize();
 		unwatchDevicePixelRatio();
 		var mediaQueryString = '(resolution: ${scale}dppx)';
 		devicePixelRatioMediaQuery = Browser.window.matchMedia(mediaQueryString);
@@ -2132,6 +2132,25 @@ class HTML5Window
 	}
 	#end
 
+	/**
+		Updates `scale` from `Browser.window.devicePixelRatio`
+		If `parent` scale is different, updates it and dispatches `onDisplayScaleChange`
+		@return `true` if scale changed
+	**/
+	private function updateScale(): Bool {
+		if (highDPI)
+		{
+			scale = Browser.window.devicePixelRatio;
+		}
+		if (parent.__scale != scale)
+		{
+			parent.__scale = scale;
+			parent.onDisplayScaleChange.dispatch();
+			return true;
+		}
+		return false;
+	}
+
 	// The size, for a frame, where nothing reports when it changes, or the element's observer has
 	// reported a change. A window that fills the page hears of changes from the window's resize event.
 	private function updateSizeForFrame():Void
@@ -2139,7 +2158,6 @@ class HTML5Window
 		if (elementSizeObserver != null)
 		{
 			if (!elementSizeChanged) return;
-			elementSizeChanged = false;
 		}
 		else if (parent.element == null)
 		{
@@ -2147,6 +2165,7 @@ class HTML5Window
 		}
 
 		updateSize();
+		elementSizeChanged = false;
 	}
 
 	private function updateSize():Void
@@ -2165,15 +2184,20 @@ class HTML5Window
 		var elementWidth:Float;
 		var elementHeight:Float;
 
-		if (parent.element != null)
-		{
-			elementWidth = parent.element.clientWidth;
-			elementHeight = parent.element.clientHeight;
-		}
-		else
-		{
-			elementWidth = Browser.window.innerWidth;
-			elementHeight = Browser.window.innerHeight;
+		if (isObservedSizeValid && scale != 0) {
+			elementWidth = observedWidth / scale;
+			elementHeight = observedHeight / scale;
+		} else {
+			if (parent.element != null)
+			{
+				elementWidth = parent.element.clientWidth;
+				elementHeight = parent.element.clientHeight;
+			}
+			else
+			{
+				elementWidth = Browser.window.innerWidth;
+				elementHeight = Browser.window.innerHeight;
+			}
 		}
 
 		// The content goes below the menu bar
@@ -2183,7 +2207,7 @@ class HTML5Window
 		}
 
 		var scaleChanged = scale != cacheElementScale;
-		if (elementWidth != cacheElementWidth || elementHeight != cacheElementHeight || scaleChanged)
+		if (elementWidth != cacheElementWidth || elementHeight != cacheElementHeight || scaleChanged || elementSizeChanged)
 		{
 			cacheElementWidth = elementWidth;
 			cacheElementHeight = elementHeight;
@@ -2195,10 +2219,13 @@ class HTML5Window
 			{
 				if (stretch)
 				{
-					if (parent.__width != elementWidth || parent.__height != elementHeight || scaleChanged)
+					if (parent.__width != elementWidth || parent.__height != elementHeight || scaleChanged || elementSizeChanged)
 					{
-						parent.__width = Std.int(elementWidth);
-						parent.__height = Std.int(elementHeight);
+						// need ceil here, otherwise the gap is immenent. 
+						// The other approiach could be to recalc scale after parent dimentions are set,
+						// but then the parent scale will be slightly different than devisePixelRatio that seems incorrect
+						parent.__width = Math.ceil(elementWidth);
+						parent.__height = Math.ceil(elementHeight);
 
 						if (canvas != null)
 						{
@@ -2236,18 +2263,19 @@ class HTML5Window
 
 					var targetWidth = elementWidth;
 					var targetHeight = elementHeight;
+
 					var marginLeft = 0;
 					var marginTop = 0;
 
 					if (scaleX < scaleY)
 					{
-						targetHeight = Math.ceil(setHeight * scaleX);
-						marginTop = Math.ceil((elementHeight - targetHeight) / 2);
+						targetHeight = Math.floor(setHeight * scaleX);
+						marginTop = Math.floor((elementHeight - targetHeight) / 2);
 					}
 					else
 					{
-						targetWidth = Math.ceil(setWidth * scaleY);
-						marginLeft = Math.ceil((elementWidth - targetWidth) / 2);
+						targetWidth = Math.floor(setWidth * scaleY);
+						marginLeft = Math.floor((elementWidth - targetWidth) / 2);
 					}
 
 					if (canvas != null)
