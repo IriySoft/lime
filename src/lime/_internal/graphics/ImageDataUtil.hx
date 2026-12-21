@@ -28,6 +28,7 @@ import lime.utils.UInt8Array;
 @:noDebug
 #end
 @:access(lime._internal.backend.native.NativeCFFI)
+@:access(lime.graphics.Image)
 @:access(lime.graphics.ImageBuffer)
 @:access(lime.math.RGBA)
 class ImageDataUtil
@@ -701,6 +702,14 @@ class ImageDataUtil
 	{
 		// TODO: Support sourceRect better, do not modify sourceImage
 
+		// As Flash's applyFilter, only the part of the rect inside both images is blurred, the part
+		// copyPixels copies, so the blur reads and writes nothing past the image
+		if (sourceRect == null || destPoint == null) return image;
+		var clippedPoint = new Vector2();
+		sourceRect = image.__clipCopy(sourceImage != null ? sourceImage : image, sourceRect, destPoint, clippedPoint);
+		if (sourceRect == null) return image;
+		destPoint = clippedPoint;
+
 		// TODO: Faster approach
 		// With alphaOnly, for a caller that then gives every pixel one color (a glow, a
 		// drop shadow): the alpha is the same premultiplied or not, and the other
@@ -717,9 +726,9 @@ class ImageDataUtil
 		// }
 
 		#if (lime_cffi && !disable_cffi && !macro)
-		// StackBlur blurs the first width * height pixels of the data, as rows width long, and with
-		// a height of 1 also reads the row after the first. The native blur takes the same steps and
-		// writes the same bytes, where the data holds all of those pixels from the start of its buffer.
+		// StackBlur blurs the first width * height pixels of the data, as rows width long. The native
+		// blur takes the same steps and writes the same bytes, where the data holds all of those pixels
+		// from the start of its buffer.
 		var data = image.buffer.data;
 		var blurWidth = Std.int(sourceRect.width);
 		var blurHeight = Std.int(sourceRect.height);
@@ -731,7 +740,7 @@ class ImageDataUtil
 			&& data.byteOffset == 0
 			&& blurWidth > 0
 			&& blurHeight > 0
-			&& (blurWidth : Float) * (blurHeight == 1 && radiusY > 0 ? 2 : blurHeight) * 4 <= data.length)
+			&& (blurWidth : Float) * blurHeight * 4 <= data.length)
 		{
 			image.copyPixels(sourceImage, sourceRect, destPoint);
 			NativeCFFI.lime_image_data_util_gaussian_blur(image, blurWidth, blurHeight, radiusX, radiusY, quality, strength, alphaOnly);
@@ -1158,22 +1167,28 @@ class ImageDataUtil
 			var sourceX:Int, sourceY:Int;
 			var u:Float, v:Float, uRatio:Float, vRatio:Float, uOpposite:Float, vOpposite:Float;
 
+			// Each sample is at ((x + 0.5) / newWidth) * imageWidth - 0.5, worked out as the whole numbers
+			// (2x + 1) * imageWidth - newWidth over 2 * newWidth, as the native code does. Rounded, a sample on
+			// a source pixel could fall a hair before it, and take its alpha from the pixel before (#2808)
+			var uSpan:Float = 2.0 * newWidth;
+			var vSpan:Float = 2.0 * newHeight;
+
 			for (y in 0...newHeight)
 			{
 				for (x in 0...newWidth)
 				{
 					// TODO: Handle more color formats
 
-					u = ((x + 0.5) / newWidth) * imageWidth - 0.5;
-					v = ((y + 0.5) / newHeight) * imageHeight - 0.5;
+					u = (2.0 * x + 1) * imageWidth - newWidth;
+					v = (2.0 * y + 1) * imageHeight - newHeight;
 
 					// Samples before the first pixel are held at the edge, as at the right and
 					// bottom, rather than extrapolated past it
 					if (u < 0) u = 0;
 					if (v < 0) v = 0;
 
-					sourceX = Std.int(u);
-					sourceY = Std.int(v);
+					sourceX = Std.int(u / uSpan);
+					sourceY = Std.int(v / vSpan);
 
 					sourceIndex = (sourceY * imageWidth + sourceX) * 4;
 					sourceIndexX = (sourceX < imageWidth - 1) ? sourceIndex + 4 : sourceIndex;
@@ -1182,8 +1197,8 @@ class ImageDataUtil
 
 					index = (y * newWidth + x) * 4;
 
-					uRatio = u - sourceX;
-					vRatio = v - sourceY;
+					uRatio = (u - sourceX * uSpan) / uSpan;
+					vRatio = (v - sourceY * vSpan) / vSpan;
 					uOpposite = 1 - uRatio;
 					vOpposite = 1 - vRatio;
 
